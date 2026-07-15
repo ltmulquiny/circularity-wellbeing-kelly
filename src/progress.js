@@ -7,7 +7,16 @@ import {
   getAllNourishCheckins,
   exportAllData,
   importAllData,
+  getAppearanceSettings,
+  saveAppearanceSettings,
 } from './db.js';
+import { applyTheme } from './theme.js';
+
+const THEME_OPTIONS = [
+  { value: 'light', label: 'Light' },
+  { value: 'dark', label: 'Dark' },
+  { value: 'system', label: 'Follow system' },
+];
 
 function isClosed(pillars) {
   return Boolean(pillars.journal && pillars.nourish && pillars.move && pillars.breathe);
@@ -109,6 +118,46 @@ export function computeSleepPattern(allDays, breatheLogs) {
   return `Sleep looks about the same either way so far (${withPct}% vs ${withoutPct}% through the night).`;
 }
 
+const WAKE_TIME_LABELS = {
+  'before-midnight': 'Before midnight',
+  '12-3am': '12–3am',
+  '3-5am': '3–5am',
+  'after-5am': 'After 5am',
+};
+const WAKE_TIME_ORDER = ['before-midnight', '12-3am', '3-5am', 'after-5am'];
+
+export function computeWakeTimeDistribution(allDays) {
+  const counts = { 'before-midnight': 0, '12-3am': 0, '3-5am': 0, 'after-5am': 0 };
+  let totalEvents = 0;
+
+  allDays.forEach((day) => {
+    const times = day.wakeEvent && Array.isArray(day.wakeEvent.approxTime) ? day.wakeEvent.approxTime : [];
+    times.forEach((t) => {
+      if (counts[t] !== undefined) {
+        counts[t]++;
+        totalEvents++;
+      }
+    });
+  });
+
+  if (totalEvents < 3) {
+    return { totalEvents, rows: [], sentence: 'Not enough wake-up detail logged yet to see a pattern. Answer the "when did you wake?" chips on the mornings it applies.' };
+  }
+
+  const rows = WAKE_TIME_ORDER.map((key) => ({
+    label: WAKE_TIME_LABELS[key],
+    count: counts[key],
+    pct: Math.round((counts[key] / totalEvents) * 100),
+  }));
+
+  const top = rows.reduce((a, b) => (b.count > a.count ? b : a), rows[0]);
+  const sentence = top.count
+    ? `Most of your logged wake-ups fall ${top.label.toLowerCase()} (${top.pct}% of ${totalEvents} logged).`
+    : 'Not enough wake-up detail logged yet to see a pattern.';
+
+  return { totalEvents, rows, sentence };
+}
+
 export function computeFoodPatterns(plans, checkins, templates = MEAL_TEMPLATES) {
   const mealsByDate = new Map();
   plans.forEach((plan) => {
@@ -187,29 +236,70 @@ export function computeFoodPatterns(plans, checkins, templates = MEAL_TEMPLATES)
   };
 }
 
+export function computeDeviationPattern(checkins) {
+  let deviationTotal = 0;
+  let deviationScoreSum = 0;
+  let plannedTotal = 0;
+  let plannedScoreSum = 0;
+
+  checkins.forEach((c) => {
+    const vals = [c.signals.energy, c.signals.gut, c.signals.mentalClarity].filter(
+      (v) => v !== null && v !== undefined
+    );
+    if (!vals.length) return;
+    const score = vals.reduce((a, b) => a + b, 0) / vals.length;
+    const meals = c.meals || {};
+    const anyDeviation = ['breakfast', 'lunch', 'dinner'].some((slot) => meals[slot] && meals[slot].ateAsPlanned === false);
+    if (anyDeviation) {
+      deviationTotal++;
+      deviationScoreSum += score;
+    } else {
+      plannedTotal++;
+      plannedScoreSum += score;
+    }
+  });
+
+  if (deviationTotal < 3 || plannedTotal < 3) {
+    return 'Not enough evening check-ins with meal logging yet to compare planned vs. off-plan days.';
+  }
+
+  const deviationAvg = deviationScoreSum / deviationTotal;
+  const plannedAvg = plannedScoreSum / plannedTotal;
+  const diff = plannedAvg - deviationAvg;
+
+  if (diff > 0.4) {
+    return `Your signals average higher on days you stuck to the plan (${plannedAvg.toFixed(1)} vs ${deviationAvg.toFixed(1)} off-plan).`;
+  }
+  if (diff < -0.4) {
+    return `Your signals look about the same or a little better on days you strayed from the plan (${deviationAvg.toFixed(1)} vs ${plannedAvg.toFixed(1)}) — worth noticing what you swapped in.`;
+  }
+  return `Sticking to the plan or not doesn't seem to move your signals much either way so far (${plannedAvg.toFixed(1)} vs ${deviationAvg.toFixed(1)}).`;
+}
+
 export async function getGreenWatchIds() {
   const [plans, checkins] = await Promise.all([getAllPlans(), getAllNourishCheckins()]);
   return computeFoodPatterns(plans, checkins, MEAL_TEMPLATES);
 }
 
 export async function renderProgressScreen(main) {
-  const [allDays, breatheLogs, plans, checkins] = await Promise.all([
+  const [allDays, breatheLogs, plans, checkins, appearance] = await Promise.all([
     getAllDays(),
     getAllBreatheLogs(),
     getAllPlans(),
     getAllNourishCheckins(),
+    getAppearanceSettings(),
   ]);
   const now = new Date();
   const stats = computeStats(allDays, now);
   const sleepSentence = computeSleepPattern(allDays, breatheLogs);
   const food = computeFoodPatterns(plans, checkins, MEAL_TEMPLATES);
+  const deviationSentence = computeDeviationPattern(checkins);
+  const wakeDist = computeWakeTimeDistribution(allDays);
 
   main.innerHTML = `
+    <div class="immersive-content">
     <div class="screen">
-      <div class="date-row">
-        <div class="journal-section-title" style="margin:0;">Progress</div>
-        <button class="exit-btn" id="progress-exit" aria-label="Close">&times;</button>
-      </div>
+      <div class="journal-section-title">Progress</div>
 
       <div class="stat-row">
         <div class="stat-tile"><strong>${stats.closedLast30}</strong><span>days closed, last 30</span></div>
@@ -223,11 +313,40 @@ export async function renderProgressScreen(main) {
       <div class="entry-card">
         <div class="entry-title" style="margin-bottom:8px;">Sleep pattern</div>
         <p class="muted-note" style="margin:0;">${sleepSentence}</p>
+        <p class="muted-note" style="margin:10px 0 ${wakeDist.rows.length ? '10px' : '0'};">${wakeDist.sentence}</p>
+        ${
+          wakeDist.rows.length
+            ? wakeDist.rows
+                .map(
+                  (r) => `
+          <div class="wake-dist-row">
+            <span class="wake-dist-label">${r.label}</span>
+            <div class="wake-dist-track"><div class="wake-dist-fill" style="width:${r.pct}%;"></div></div>
+            <span class="wake-dist-count">${r.count}</span>
+          </div>`
+                )
+                .join('')
+            : ''
+        }
       </div>
 
       <div class="entry-card">
         <div class="entry-title" style="margin-bottom:8px;">Green list</div>
         <p class="muted-note" style="margin:0;">${food.sentence}</p>
+      </div>
+
+      <div class="entry-card">
+        <div class="entry-title" style="margin-bottom:8px;">Planned vs. off-plan</div>
+        <p class="muted-note" style="margin:0;">${deviationSentence}</p>
+      </div>
+
+      <div class="journal-section-title">Appearance</div>
+      <div class="entry-card">
+        <div class="duration-chips" id="theme-chips" style="justify-content:flex-start;">
+          ${THEME_OPTIONS.map(
+            (o) => `<button class="duration-chip ${appearance.theme === o.value ? 'selected' : ''}" data-theme-choice="${o.value}">${o.label}</button>`
+          ).join('')}
+        </div>
       </div>
 
       <div class="journal-section-title">Backup</div>
@@ -240,10 +359,27 @@ export async function renderProgressScreen(main) {
         <input type="file" id="import-file" accept="application/json" hidden />
         <div id="backup-status" class="muted-note" style="margin-top:10px;"></div>
       </div>
+    </div>
+    </div>
+    <div class="back-bar">
+      <button class="back-bar-btn" id="progress-exit">Back to Today</button>
     </div>`;
 
   document.getElementById('progress-exit').addEventListener('click', () => {
     location.hash = '#/today';
+  });
+
+  document.getElementById('theme-chips').querySelectorAll('[data-theme-choice]').forEach((chip) => {
+    chip.addEventListener('click', async () => {
+      const theme = chip.dataset.themeChoice;
+      appearance.theme = theme;
+      await saveAppearanceSettings(appearance);
+      applyTheme(theme);
+      document
+        .getElementById('theme-chips')
+        .querySelectorAll('[data-theme-choice]')
+        .forEach((c) => c.classList.toggle('selected', c.dataset.themeChoice === theme));
+    });
   });
 
   wireBackup(main);

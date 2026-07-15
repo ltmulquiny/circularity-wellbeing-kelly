@@ -16,6 +16,19 @@
   <meta name="apple-mobile-web-app-title" content="Circularity" />
 
   <link rel="stylesheet" href="./src/styles.css" />
+  <script>
+    // Apply any saved appearance choice immediately, before first paint,
+    // to avoid a flash of the wrong theme. main.js reconciles this with
+    // IndexedDB (the source of truth) once it loads.
+    (function () {
+      try {
+        var theme = localStorage.getItem('circularity-theme');
+        if (theme === 'light' || theme === 'dark') {
+          document.documentElement.setAttribute('data-theme', theme);
+        }
+      } catch (e) {}
+    })();
+  </script>
 </head>
 <body>
   <div id="app">

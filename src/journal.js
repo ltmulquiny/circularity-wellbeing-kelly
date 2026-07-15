@@ -7,7 +7,12 @@ import {
   getAllJournalEntries,
   savePhoto,
   getPhoto,
+  getAllMoveLogs,
 } from './db.js';
+import { GYM_CARDS, MOVEMENT_ORDER } from './move-content.js';
+import { recognizeText, isOcrSupported } from './ocr.js';
+
+const PRIMARY_PROMPT_KEY = { morning: 'reflection', evening: 'wentWell' };
 
 function escapeHtml(str) {
   return String(str || '').replace(/[&<>"']/g, (c) => ({
@@ -124,7 +129,27 @@ export function entryCardHTML(period, entry, theme) {
     </div>`;
 }
 
-function archiveRowHTML(dateKey, entriesByPeriod, theme) {
+function trainingSectionHTML(moveLog) {
+  if (!moveLog || !moveLog.type) return '';
+
+  let summary;
+  if (moveLog.type === 'circuit') {
+    const tickedCount = MOVEMENT_ORDER.filter((m) => moveLog.tickedExercises && moveLog.tickedExercises[m]).length;
+    summary = `Circuit — ${tickedCount}/${MOVEMENT_ORDER.length} done`;
+  } else {
+    const card = GYM_CARDS[moveLog.gymCard];
+    if (!card) return '';
+    const tickedCount = card.exercises.filter((_, i) => moveLog.tickedExercises && moveLog.tickedExercises[`ex_${i}`]).length;
+    summary = `${card.label} — ${tickedCount}/${card.exercises.length} done`;
+  }
+
+  const extras =
+    moveLog.extras && moveLog.extras.trim() ? `<div class="archive-answer">${escapeHtml(moveLog.extras)}</div>` : '';
+
+  return `<div class="archive-entry-title">Training</div><div class="archive-answer">${summary}</div>${extras}`;
+}
+
+function archiveRowHTML(dateKey, entriesByPeriod, theme, moveLog) {
   const morning = entriesByPeriod.morning;
   const evening = entriesByPeriod.evening;
 
@@ -145,7 +170,7 @@ function archiveRowHTML(dateKey, entriesByPeriod, theme) {
     return `<div class="archive-entry-title">${title}</div>${rows}${free}`;
   };
 
-  const body = section(morning, 'Morning') + section(evening, 'Evening');
+  const body = section(morning, 'Morning') + section(evening, 'Evening') + trainingSectionHTML(moveLog);
 
   return `
     <div class="archive-row" data-date="${dateKey}">
@@ -173,10 +198,11 @@ export async function renderJournalScreen(main) {
   const dateKey = todayKey(now);
   const { theme } = getThemeForDate(now);
 
-  const [morning, evening, allEntries] = await Promise.all([
+  const [morning, evening, allEntries, allMoveLogs] = await Promise.all([
     getJournalEntry(dateKey, 'morning'),
     getJournalEntry(dateKey, 'evening'),
     getAllJournalEntries(),
+    getAllMoveLogs(),
   ]);
 
   const pastByDate = {};
@@ -185,7 +211,14 @@ export async function renderJournalScreen(main) {
     if (!pastByDate[e.date]) pastByDate[e.date] = {};
     pastByDate[e.date][e.period] = e;
   }
-  const pastDates = Object.keys(pastByDate).sort((a, b) => (a < b ? 1 : -1));
+  const moveLogByDate = {};
+  for (const l of allMoveLogs) {
+    if (l.date === dateKey) continue;
+    moveLogByDate[l.date] = l;
+  }
+  const pastDates = Array.from(new Set([...Object.keys(pastByDate), ...Object.keys(moveLogByDate)])).sort((a, b) =>
+    a < b ? 1 : -1
+  );
 
   main.innerHTML = `
     <div class="screen">
@@ -200,7 +233,7 @@ export async function renderJournalScreen(main) {
         ${
           pastDates.length
             ? pastDates
-                .map((d) => archiveRowHTML(d, pastByDate[d], getThemeForDate(parseDateKey(d)).theme))
+                .map((d) => archiveRowHTML(d, pastByDate[d] || {}, getThemeForDate(parseDateKey(d)).theme, moveLogByDate[d]))
                 .join('')
             : '<div class="archive-empty">Past days will appear here once you have written a few entries.</div>'
         }
@@ -256,13 +289,117 @@ export function wireEntryCard(root, period, entry, dateKey, theme, onStructuralC
     photoInput.addEventListener('change', async () => {
       const file = photoInput.files && photoInput.files[0];
       if (!file) return;
+      renderPhotoChoice(card, file, entry, period, dateKey, onStructuralChange);
+    });
+  }
+}
+
+function photoChoiceHTML(previewUrl) {
+  return `
+    <div class="photo-choice">
+      <img class="photo-thumb" src="${previewUrl}" />
+      <p class="muted-note" style="margin:0;">What would you like to do with this photo?</p>
+      <div class="duration-chips" style="justify-content:flex-start;">
+        <button class="duration-chip" data-choice="photo-only">Keep photo only</button>
+        ${isOcrSupported() ? '<button class="duration-chip" data-choice="text-only">Convert to text</button>' : ''}
+        ${isOcrSupported() ? '<button class="duration-chip" data-choice="both">Keep both</button>' : ''}
+      </div>
+      <button class="recipe-btn" data-choice="cancel" style="align-self:flex-start;">Cancel</button>
+    </div>`;
+}
+
+function renderPhotoChoice(card, file, entry, period, dateKey, onStructuralChange) {
+  const body = card.querySelector('.entry-body');
+  const previewUrl = URL.createObjectURL(file);
+  body.innerHTML = photoChoiceHTML(previewUrl);
+
+  body.querySelector('[data-choice="cancel"]').addEventListener('click', () => {
+    URL.revokeObjectURL(previewUrl);
+    onStructuralChange();
+  });
+
+  const photoOnlyBtn = body.querySelector('[data-choice="photo-only"]');
+  if (photoOnlyBtn) {
+    photoOnlyBtn.addEventListener('click', async () => {
       const photoId = await savePhoto(file);
       entry.photoId = photoId;
       await saveJournalEntry(entry);
       if (period === 'morning') await syncJournalPillar(dateKey);
+      URL.revokeObjectURL(previewUrl);
       onStructuralChange();
     });
   }
+
+  const textOnlyBtn = body.querySelector('[data-choice="text-only"]');
+  if (textOnlyBtn) {
+    textOnlyBtn.addEventListener('click', () => {
+      runOcrAndReview(body, file, previewUrl, { keepPhoto: false }, entry, period, dateKey, onStructuralChange);
+    });
+  }
+
+  const bothBtn = body.querySelector('[data-choice="both"]');
+  if (bothBtn) {
+    bothBtn.addEventListener('click', () => {
+      runOcrAndReview(body, file, previewUrl, { keepPhoto: true }, entry, period, dateKey, onStructuralChange);
+    });
+  }
+}
+
+async function runOcrAndReview(body, file, previewUrl, { keepPhoto }, entry, period, dateKey, onStructuralChange) {
+  body.innerHTML = `
+    <div class="photo-choice">
+      <img class="photo-thumb" src="${previewUrl}" />
+      <p class="muted-note" id="ocr-status" style="margin:0;">Reading text from photo…</p>
+    </div>`;
+  const statusEl = body.querySelector('#ocr-status');
+
+  let text = '';
+  let failed = false;
+  try {
+    text = await recognizeText(file, (m) => {
+      if (statusEl && m.status === 'recognizing text') {
+        statusEl.textContent = `Reading text from photo… ${Math.round((m.progress || 0) * 100)}%`;
+      }
+    });
+  } catch (e) {
+    failed = true;
+  }
+
+  body.innerHTML = `
+    <div class="photo-choice">
+      <img class="photo-thumb" src="${previewUrl}" />
+      ${failed ? '<p class="muted-note" style="margin:0;">Couldn’t read text from that photo. You can still edit this by hand, or go back and keep the photo only.</p>' : ''}
+      <div class="free-text-block">
+        <label class="free-text-label">Extracted text (edit as needed)</label>
+        <textarea class="prompt-input" id="ocr-text" rows="5">${escapeHtml(text)}</textarea>
+      </div>
+      <div class="duration-chips" style="justify-content:flex-start;">
+        <button class="cta-button" id="ocr-save" style="width:auto; flex:1;">Save</button>
+        <button class="recipe-btn" id="ocr-cancel">Cancel</button>
+      </div>
+    </div>`;
+
+  document.getElementById('ocr-cancel').addEventListener('click', () => {
+    URL.revokeObjectURL(previewUrl);
+    onStructuralChange();
+  });
+
+  document.getElementById('ocr-save').addEventListener('click', async () => {
+    const finalText = document.getElementById('ocr-text').value.trim();
+    if (keepPhoto) {
+      const photoId = await savePhoto(file);
+      entry.photoId = photoId;
+      entry.mode = 'photo';
+      entry.freeText = finalText;
+    } else {
+      entry.mode = 'type';
+      entry.prompts[PRIMARY_PROMPT_KEY[period]] = finalText;
+    }
+    await saveJournalEntry(entry);
+    if (period === 'morning') await syncJournalPillar(dateKey);
+    URL.revokeObjectURL(previewUrl);
+    onStructuralChange();
+  });
 }
 
 function wireArchive(main) {

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'circularity-shell-v11';
+const CACHE_NAME = 'circularity-shell-v19';
 
 const SHELL_FILES = [
   './',
@@ -16,12 +16,27 @@ const SHELL_FILES = [
   './src/breathe-protocols.js',
   './src/move.js',
   './src/move-content.js',
+  './src/exercise-icons.js',
   './src/nourish.js',
   './src/nourish-content.js',
   './src/progress.js',
+  './src/wake-lock.js',
+  './src/theme.js',
+  './src/voice.js',
+  './src/ambient.js',
+  './src/ocr.js',
+  './src/curiosity.js',
+  './src/curiosity-content.js',
+  './src/curiosity-archive.js',
   './icons/icon-192.png',
   './icons/icon-512.png',
   './icons/icon-maskable-512.png',
+  // Tesseract.js OCR engine: the JS glue is precached (small); the WASM
+  // core (~3.9MB) and English trained data (~2.9MB) are cached on first
+  // real OCR use instead, via the runtime fetch handler below, so a fresh
+  // install doesn't force a ~7MB download for a feature not everyone uses.
+  './vendor/tesseract/tesseract.min.js',
+  './vendor/tesseract/worker.min.js',
 ];
 
 self.addEventListener('install', (event) => {

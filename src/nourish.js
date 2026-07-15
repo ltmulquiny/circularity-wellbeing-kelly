@@ -16,6 +16,16 @@ const DAY_ABBR = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const MEAL_SLOTS = ['breakfast', 'lunch', 'dinner'];
 const MEAL_LABEL = { breakfast: 'Breakfast', lunch: 'Lunch', dinner: 'Dinner' };
 
+function escapeHtml(str) {
+  return String(str || '').replace(/[&<>"']/g, (c) => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;',
+  }[c]));
+}
+
 function templateById(id) {
   return MEAL_TEMPLATES.find((t) => t.id === id);
 }
@@ -107,10 +117,21 @@ function mealCardHTML(slot, templateId, swappable, alternates) {
           <div class="meal-slot-label">${MEAL_LABEL[slot]}</div>
           <div class="meal-name">${t.name}</div>
         </div>
-        ${swappable ? `<button class="swap-btn" data-swap="${slot}" aria-label="Swap">⇄</button>` : ''}
+        <div style="display:flex; gap:6px;">
+          <button class="recipe-btn" data-recipe="${slot}">Recipe</button>
+          ${swappable ? `<button class="swap-btn" data-swap="${slot}" aria-label="Swap">⇄</button>` : ''}
+        </div>
       </div>
       <div class="meal-framework">${t.protein} · ${t.plants} · ${t.fibre} · ${t.carbs}</div>
-      <div class="meal-steps">${t.steps.join(' ')}</div>
+      <div class="meal-recipe-detail" id="recipe-${slot}" style="display:none;">
+        <div class="recipe-time">⏱ ${t.time}</div>
+        <ul class="recipe-ingredients">
+          ${t.ingredients.map((ing) => `<li><span>${ing.name}</span><span class="ing-amount">${ing.amount}</span></li>`).join('')}
+        </ul>
+        <ol class="recipe-steps">
+          ${t.steps.map((s) => `<li>${s}</li>`).join('')}
+        </ol>
+      </div>
       <div class="meal-alternates" id="alt-${slot}" style="display:none;">
         ${(alternates || [])
           .map((alt) => `<button class="duration-chip" data-pick="${slot}:${alt.id}">${alt.name}</button>`)
@@ -198,7 +219,25 @@ export async function renderNourishScreen(main) {
 
       <div class="entry-card" id="checkin-card">
         <div class="entry-title" style="margin-bottom:8px;">Evening check-in</div>
-        <div class="duration-chips" style="justify-content:flex-start; flex-wrap:wrap;">
+
+        <div class="entry-title" style="margin-bottom:4px; font-size:13px;">Today's meals</div>
+        ${MEAL_SLOTS.map((slot) => {
+          const t = templateById(todayPlan[slot]);
+          const meal = checkin.meals[slot];
+          return `
+          <div class="meal-log-row" data-meal-slot="${slot}">
+            <div class="meal-log-head">
+              <span class="meal-log-name">${MEAL_LABEL[slot]}: ${t.name}</span>
+            </div>
+            <div class="duration-chips" style="justify-content:flex-start;">
+              <button class="duration-chip ${meal.ateAsPlanned ? 'selected' : ''}" data-meal-choice="${slot}:planned">Ate as planned</button>
+              <button class="duration-chip ${!meal.ateAsPlanned ? 'selected' : ''}" data-meal-choice="${slot}:different">Ate something else</button>
+            </div>
+            <textarea class="prompt-input meal-note" data-meal-note="${slot}" rows="2" placeholder="What did you have instead?" style="display:${meal.ateAsPlanned ? 'none' : 'block'};">${escapeHtml(meal.note || '')}</textarea>
+          </div>`;
+        }).join('')}
+
+        <div class="duration-chips" style="justify-content:flex-start; flex-wrap:wrap; margin-top:6px;">
           <button class="duration-chip ${checkin.checkpoints.wholeFoods ? 'selected' : ''}" data-checkpoint="wholeFoods">Mostly whole foods</button>
           <button class="duration-chip ${checkin.checkpoints.proteinEachMeal ? 'selected' : ''}" data-checkpoint="proteinEachMeal">Protein each meal</button>
           <button class="duration-chip ${checkin.checkpoints.microbiome ? 'selected' : ''}" data-checkpoint="microbiome">Fed the microbiome</button>
@@ -236,6 +275,16 @@ function wireNourishScreen(main, plan, settings, checkin, dateKey) {
     location.hash = '#/shopping-list';
   });
 
+  main.querySelectorAll('[data-recipe]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const slot = btn.dataset.recipe;
+      const detail = document.getElementById(`recipe-${slot}`);
+      const isOpen = detail.style.display !== 'none';
+      detail.style.display = isOpen ? 'none' : 'flex';
+      btn.textContent = isOpen ? 'Recipe' : 'Hide recipe';
+    });
+  });
+
   main.querySelectorAll('.swap-btn').forEach((btn) => {
     btn.addEventListener('click', async () => {
       const slot = btn.dataset.swap;
@@ -258,6 +307,30 @@ function wireNourishScreen(main, plan, settings, checkin, dateKey) {
           renderNourishScreen(main);
         });
       });
+    });
+  });
+
+  main.querySelectorAll('[data-meal-choice]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const [slot, choice] = btn.dataset.mealChoice.split(':');
+      const ateAsPlanned = choice === 'planned';
+      checkin.meals[slot].ateAsPlanned = ateAsPlanned;
+      await saveNourishCheckin(checkin);
+      const row = main.querySelector(`.meal-log-row[data-meal-slot="${slot}"]`);
+      row.querySelectorAll('[data-meal-choice]').forEach((b) => {
+        b.classList.toggle('selected', b.dataset.mealChoice === `${slot}:${choice}`);
+      });
+      row.querySelector('.meal-note').style.display = ateAsPlanned ? 'none' : 'block';
+    });
+  });
+
+  main.querySelectorAll('[data-meal-note]').forEach((textarea) => {
+    let saveTimer = null;
+    textarea.addEventListener('input', () => {
+      clearTimeout(saveTimer);
+      const slot = textarea.dataset.mealNote;
+      checkin.meals[slot].note = textarea.value;
+      saveTimer = setTimeout(() => saveNourishCheckin(checkin), 400);
     });
   });
 
@@ -312,7 +385,14 @@ function renderPlanDayPicker(main, settings) {
           </div>`
         ).join('')}
       </div>
+    </div>
+    <div class="back-bar">
+      <button class="back-bar-btn" id="plan-day-back">Back</button>
     </div>`;
+
+  document.getElementById('plan-day-back').addEventListener('click', () => {
+    renderNourishScreen(main);
+  });
 
   main.querySelectorAll('[data-day]').forEach((card) => {
     card.addEventListener('click', async () => {
@@ -343,6 +423,7 @@ export async function renderShoppingListScreen(main) {
   const checked = plan.shoppingChecked || {};
 
   main.innerHTML = `
+    <div class="immersive-content">
     <div class="screen">
       <div class="journal-section-title">Shopping list</div>
       ${sections
@@ -365,7 +446,15 @@ export async function renderShoppingListScreen(main) {
         </div>`
         )
         .join('')}
+    </div>
+    </div>
+    <div class="back-bar">
+      <button class="back-bar-btn" id="shopping-back">Back to Nourish</button>
     </div>`;
+
+  document.getElementById('shopping-back').addEventListener('click', () => {
+    location.hash = '#/nourish';
+  });
 
   main.querySelectorAll('[data-item]').forEach((input) => {
     input.addEventListener('change', async () => {

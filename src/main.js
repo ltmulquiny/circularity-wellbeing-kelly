@@ -1,19 +1,38 @@
 import { getThemeForDate } from './content.js';
-import { getDay, todayKey, setSleep } from './db.js';
+import { getDay, todayKey, setSleep, setWakeEvent, getAppearanceSettings, getCuriosityLog, markCuriosityRead } from './db.js';
+import { applyTheme } from './theme.js';
 import { renderRing, countClosed, PILLAR_ORDER } from './ring.js';
 import { ICONS } from './icons.js';
 import { renderJournalScreen } from './journal.js';
 import { renderBreatheScreen } from './breathe.js';
 import { renderDescentStep1, renderDescentPlayer, stopWindDown } from './descent.js';
-import { renderResetPlayer, renderSteadyPlayer, renderSitSetup, stopProtocolTimer } from './breathe-protocols.js';
+import { renderResetPlayer, renderSteadySetup, renderSitSetup, stopProtocolTimer } from './breathe-protocols.js';
 import { renderMoveScreen, renderCircuitScreen, renderGymCardScreen } from './move.js';
 import { renderNourishScreen, renderShoppingListScreen } from './nourish.js';
 import { renderProgressScreen } from './progress.js';
+import { endWakeSession } from './wake-lock.js';
+import { getCuriosityCardForDate } from './curiosity.js';
+import { CATEGORY_LABELS } from './curiosity-content.js';
+import { renderCuriosityArchive } from './curiosity-archive.js';
 
 const SLEEP_OPTIONS = [
   { value: 'through', label: 'Slept through' },
   { value: 'brief', label: 'Woke briefly' },
   { value: 'struggled', label: 'Woke, struggled' },
+];
+
+const WAKE_TIME_OPTIONS = [
+  { value: 'before-midnight', label: 'Before midnight' },
+  { value: '12-3am', label: '12–3am' },
+  { value: '3-5am', label: '3–5am' },
+  { value: 'after-5am', label: 'After 5am' },
+];
+
+const WAKE_DURATION_OPTIONS = [
+  { value: 'under-5', label: '< 5 min' },
+  { value: '5-15', label: '5–15 min' },
+  { value: '15-30', label: '15–30 min' },
+  { value: 'over-30', label: '30+ min' },
 ];
 
 const NAV = [
@@ -24,17 +43,24 @@ const NAV = [
   { route: 'breathe', label: 'Breathe', icon: ICONS.breathe },
 ];
 
-const IMMERSIVE_ROUTES = ['descent', 'descent-player', 'reset', 'steady', 'sit'];
-const MOVE_SUB_ROUTES = ['circuit', 'gym-push', 'gym-pull', 'gym-legs'];
-const NOURISH_SUB_ROUTES = ['shopping-list'];
-const NAV_PARENT = {
-  circuit: 'move',
-  'gym-push': 'move',
-  'gym-pull': 'move',
-  'gym-legs': 'move',
-  'shopping-list': 'nourish',
-};
-const ALL_ROUTES = [...NAV.map((n) => n.route), ...IMMERSIVE_ROUTES, ...MOVE_SUB_ROUTES, ...NOURISH_SUB_ROUTES, 'progress'];
+// Every screen deeper than the five main tabs is immersive: header and
+// bottom-nav hide, and the screen supplies its own explicit Back/Close
+// control at the bottom (back-bar or bottom-close-wrap).
+const IMMERSIVE_ROUTES = [
+  'descent',
+  'descent-player',
+  'reset',
+  'steady',
+  'sit',
+  'circuit',
+  'gym-push',
+  'gym-pull',
+  'gym-legs',
+  'shopping-list',
+  'progress',
+  'curiosity-archive',
+];
+const ALL_ROUTES = [...NAV.map((n) => n.route), ...IMMERSIVE_ROUTES];
 const appEl = document.getElementById('app');
 
 const PILLAR_META = {
@@ -114,6 +140,9 @@ async function renderToday() {
   const yesterdayDay = await getDay(yesterdayKey);
   const showSleepCard = yesterdayDay.sleep === null;
 
+  const curiosityCard = getCuriosityCardForDate(now);
+  const curiosityLog = await getCuriosityLog(dateKey);
+
   main.innerHTML = `
     <div class="screen">
       ${
@@ -163,6 +192,15 @@ async function renderToday() {
           </div>`;
         }).join('')}
       </div>
+
+      <div class="journal-section-title">Something to sit with</div>
+      <div class="quote-card" id="curiosity-card">
+        <span class="theme-pill" style="margin-bottom:8px;">${CATEGORY_LABELS[curiosityCard.category]}</span>
+        <p class="quote-line">${curiosityCard.title}</p>
+        <p class="quote-reflection">${curiosityCard.body}</p>
+        <p class="quote-hint">${curiosityLog.read ? 'Read · tap to open again' : 'Tap to read · 1–2 min'}</p>
+      </div>
+      <button class="recipe-btn" id="curiosity-archive-link" style="margin-top:8px;">Browse past cards</button>
     </div>
   `;
 
@@ -171,6 +209,23 @@ async function renderToday() {
     quoteCard.classList.toggle('expanded');
     const hint = quoteCard.querySelector('.quote-hint');
     hint.textContent = quoteCard.classList.contains('expanded') ? 'Tap to collapse' : 'Tap to expand';
+  });
+
+  const curiosityCardEl = document.getElementById('curiosity-card');
+  curiosityCardEl.addEventListener('click', async () => {
+    curiosityCardEl.classList.toggle('expanded');
+    if (curiosityCardEl.classList.contains('expanded') && !curiosityLog.read) {
+      await markCuriosityRead(dateKey);
+      curiosityLog.read = true;
+    }
+    const hint = curiosityCardEl.querySelector('.quote-hint');
+    hint.textContent = curiosityCardEl.classList.contains('expanded')
+      ? 'Tap to collapse'
+      : 'Read · tap to open again';
+  });
+
+  document.getElementById('curiosity-archive-link').addEventListener('click', () => {
+    location.hash = '#/curiosity-archive';
   });
 
   main.querySelectorAll('.rhythm-item').forEach((item) => {
@@ -182,11 +237,66 @@ async function renderToday() {
   if (showSleepCard) {
     main.querySelectorAll('[data-sleep]').forEach((btn) => {
       btn.addEventListener('click', async () => {
-        await setSleep(yesterdayKey, btn.dataset.sleep);
-        renderToday();
+        const value = btn.dataset.sleep;
+        await setSleep(yesterdayKey, value);
+        if (value === 'through') {
+          renderToday();
+        } else {
+          renderWakeFollowUp(yesterdayKey);
+        }
       });
     });
   }
+}
+
+function renderWakeFollowUp(yesterdayKey) {
+  const card = document.getElementById('sleep-card');
+  if (!card) return;
+
+  const selectedTimes = new Set();
+  let selectedDuration = null;
+
+  card.innerHTML = `
+    <div class="sleep-question">When did you wake? (pick any)</div>
+    <div class="sleep-options" id="wake-time-chips">
+      ${WAKE_TIME_OPTIONS.map((o) => `<button class="duration-chip" data-wake-time="${o.value}">${o.label}</button>`).join('')}
+    </div>
+    <div class="sleep-question" style="margin-top:14px;">About how long were you awake?</div>
+    <div class="sleep-options" id="wake-duration-chips">
+      ${WAKE_DURATION_OPTIONS.map((o) => `<button class="duration-chip" data-wake-duration="${o.value}">${o.label}</button>`).join('')}
+    </div>
+    <textarea class="prompt-input" id="wake-note" rows="2" placeholder="Anything else worth noting? (optional)" style="margin-top:12px;"></textarea>
+    <button class="cta-button" id="wake-save" style="margin-top:12px;">Save</button>
+  `;
+
+  card.querySelectorAll('[data-wake-time]').forEach((chip) => {
+    chip.addEventListener('click', () => {
+      const value = chip.dataset.wakeTime;
+      if (selectedTimes.has(value)) {
+        selectedTimes.delete(value);
+        chip.classList.remove('selected');
+      } else {
+        selectedTimes.add(value);
+        chip.classList.add('selected');
+      }
+    });
+  });
+
+  card.querySelectorAll('[data-wake-duration]').forEach((chip) => {
+    chip.addEventListener('click', () => {
+      selectedDuration = chip.dataset.wakeDuration;
+      card.querySelectorAll('[data-wake-duration]').forEach((c) => c.classList.toggle('selected', c === chip));
+    });
+  });
+
+  document.getElementById('wake-save').addEventListener('click', async () => {
+    await setWakeEvent(yesterdayKey, {
+      approxTime: Array.from(selectedTimes),
+      duration: selectedDuration,
+      note: document.getElementById('wake-note').value.trim(),
+    });
+    renderToday();
+  });
 }
 
 function renderStub(route) {
@@ -206,9 +316,10 @@ async function render() {
 
   stopWindDown();
   stopProtocolTimer();
+  endWakeSession();
   appEl.classList.toggle('immersive', IMMERSIVE_ROUTES.includes(route));
 
-  if (!IMMERSIVE_ROUTES.includes(route)) renderNav(NAV_PARENT[route] || route);
+  if (!IMMERSIVE_ROUTES.includes(route)) renderNav(route);
 
   if (route === 'today') {
     await renderToday();
@@ -237,11 +348,13 @@ async function render() {
   } else if (route === 'reset') {
     await renderResetPlayer(main);
   } else if (route === 'steady') {
-    await renderSteadyPlayer(main);
+    await renderSteadySetup(main);
   } else if (route === 'sit') {
     await renderSitSetup(main);
   } else if (route === 'progress') {
     await renderProgressScreen(main);
+  } else if (route === 'curiosity-archive') {
+    await renderCuriosityArchive(main);
   } else {
     renderStub(route);
   }
@@ -250,6 +363,8 @@ async function render() {
 window.addEventListener('hashchange', render);
 window.addEventListener('DOMContentLoaded', render);
 if (document.readyState !== 'loading') render();
+
+getAppearanceSettings().then((settings) => applyTheme(settings.theme));
 
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', () => {
