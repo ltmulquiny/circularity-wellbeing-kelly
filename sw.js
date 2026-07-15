@@ -1,4 +1,4 @@
-const CACHE_NAME = 'circularity-shell-v19';
+const CACHE_NAME = 'circularity-shell-kelly-v19';
 
 const SHELL_FILES = [
   './',

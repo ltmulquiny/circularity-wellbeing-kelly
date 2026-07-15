@@ -3,7 +3,7 @@
 // state for that day, extensible by later slices (journal entries, meals,
 // training, sleep, etc).
 
-const DB_NAME = 'circularity-wellbeing';
+const DB_NAME = 'circularity-wellbeing-kelly';
 const DB_VERSION = 6;
 const STORE_DAYS = 'days';
 const STORE_JOURNAL = 'journal';

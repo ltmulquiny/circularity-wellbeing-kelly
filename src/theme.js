@@ -9,9 +9,9 @@ export function applyTheme(theme) {
   }
   try {
     if (theme === 'light' || theme === 'dark') {
-      localStorage.setItem('circularity-theme', theme);
+      localStorage.setItem('circularity-theme-kelly', theme);
     } else {
-      localStorage.removeItem('circularity-theme');
+      localStorage.removeItem('circularity-theme-kelly');
     }
   } catch (e) {
     // localStorage unavailable — theme still applies for this session.
